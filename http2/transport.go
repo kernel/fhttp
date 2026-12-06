@@ -148,7 +148,7 @@ type Transport struct {
 
 	// OnHealthCheckFailure, if non-nil, is called after a failed health-check
 	// PING closes conn and removes it from the pool. The error is the original
-	// Ping error, not the generic error returned to interrupted requests.
+	// Ping error, not the error returned to interrupted requests.
 	// The callback may be called concurrently for different connections.
 	OnHealthCheckFailure func(conn net.Conn, err error)
 
@@ -1010,7 +1010,7 @@ func (cc *ClientConn) healthCheck() {
 		details.ActiveStreamsAtFailure = len(cc.streams)
 		cc.mu.Unlock()
 		details.TotalDuration = time.Since(started)
-		cc.closeForLostPing()
+		cc.closeForError(details.streamError())
 		cc.t.connPool().MarkDead(cc)
 		if cc.t.OnHealthCheckFailure != nil {
 			cc.t.OnHealthCheckFailure(cc.tconn, err)
@@ -1243,13 +1243,6 @@ func (cc *ClientConn) closeForError(err error) error {
 // In-flight requests are interrupted. For a graceful shutdown, use Shutdown instead.
 func (cc *ClientConn) Close() error {
 	err := errors.New("http2: client connection force closed via ClientConn.Close")
-
-	return cc.closeForError(err)
-}
-
-// closes the client connection immediately. In-flight requests are interrupted.
-func (cc *ClientConn) closeForLostPing() error {
-	err := errors.New("http2: client connection lost")
 
 	return cc.closeForError(err)
 }
@@ -2970,15 +2963,22 @@ func (cc *ClientConn) ping(ctx context.Context) (details HealthCheckFailureDetai
 		return details, err
 	}
 	details.PingWriteCompleted = true
-	details.DeadlineExpiredBeforeAckWait = errors.Is(ctx.Err(), context.DeadlineExceeded)
 	details.Phase = "ack_wait"
 	ackStarted := time.Now()
+	// Compare against the deadline instead of checking ctx.Err(): the context's
+	// timer may not have fired yet even though the write used up the budget.
+	deadline, hasDeadline := ctx.Deadline()
+	details.DeadlineExpiredBeforeAckWait = hasDeadline && !ackStarted.Before(deadline)
 	defer func() { details.AckWait = time.Since(ackStarted) }()
 	select {
 	case <-c:
 		return details, nil
 	case <-ctx.Done():
-		return details, ctx.Err()
+		err := ctx.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
+			details.noteAckDeadline(deadline, c, cc.readerDone)
+		}
+		return details, err
 	case <-cc.readerDone:
 		// connection closed
 		return details, cc.readerErr

@@ -3402,8 +3402,10 @@ func TestTransportCloseAfterLostPing(t *testing.T) {
 		defer close(clientDone)
 		req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
 		_, err := ct.tr.RoundTrip(req)
-		if err == nil || !strings.Contains(err.Error(), "client connection lost") {
-			return fmt.Errorf("expected to get error about \"connection lost\", got %v", err)
+		var timeout PingAckTimeoutError
+		if !errors.As(err, &timeout) || timeout.Deadline.IsZero() || timeout.Deadline.After(time.Now()) ||
+			err.Error() != "http2: client connection lost" || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("stream error = %T %v, deadline %v", err, err, timeout.Deadline)
 		}
 		select {
 		case err := <-pingFailure:
@@ -3415,7 +3417,8 @@ func TestTransportCloseAfterLostPing(t *testing.T) {
 		}
 		select {
 		case details := <-pingDetails:
-			if details.Phase != "ack_wait" || !details.PingWriteCompleted || details.DeadlineExpiredBeforeAckWait ||
+			if !details.AckTimeoutAt.Equal(timeout.Deadline) || details.AckWait != timeout.AckWait ||
+				details.Phase != "ack_wait" || !details.PingWriteCompleted || details.DeadlineExpiredBeforeAckWait ||
 				details.ActiveStreamsAtStart != 1 || details.ActiveStreamsAtFailure != 1 || details.AckWait < ct.tr.PingTimeout/2 {
 				return fmt.Errorf("unexpected health check details: %+v", details)
 			}
@@ -3426,6 +3429,55 @@ func TestTransportCloseAfterLostPing(t *testing.T) {
 	}
 	ct.server = func() error {
 		ct.greet()
+		<-clientDone
+		return nil
+	}
+	ct.run()
+}
+
+// A stream whose response headers already arrived sees the ACK timeout on its
+// body instead of on RoundTrip.
+func TestTransportBodyReadAfterLostPing(t *testing.T) {
+	clientDone := make(chan struct{})
+	ct := newClientTester(t)
+	ct.tr.PingTimeout = 100 * time.Millisecond
+	ct.tr.ReadIdleTimeout = 100 * time.Millisecond
+	ct.client = func() error {
+		defer ct.cc.(*net.TCPConn).CloseWrite()
+		defer close(clientDone)
+		req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
+		res, err := ct.tr.RoundTrip(req)
+		if err != nil {
+			return fmt.Errorf("RoundTrip: %v", err)
+		}
+		defer res.Body.Close()
+		_, err = ioutil.ReadAll(res.Body)
+		var timeout PingAckTimeoutError
+		if !errors.As(err, &timeout) || timeout.Deadline.IsZero() || err.Error() != "http2: client connection lost" {
+			return fmt.Errorf("body read error = %T %v", err, err)
+		}
+		return nil
+	}
+	ct.server = func() error {
+		ct.greet()
+		for {
+			f, err := ct.fr.ReadFrame()
+			if err != nil {
+				return err
+			}
+			if hf, ok := f.(*HeadersFrame); ok {
+				var buf bytes.Buffer
+				enc := hpack.NewEncoder(&buf)
+				enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+				ct.fr.WriteHeaders(HeadersFrameParam{
+					StreamID:      hf.StreamID,
+					EndHeaders:    true,
+					BlockFragment: buf.Bytes(),
+				})
+				break
+			}
+		}
+		// Stop reading so the client's PING is never acknowledged.
 		<-clientDone
 		return nil
 	}
