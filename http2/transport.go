@@ -101,6 +101,22 @@ type Transport struct {
 	// falls back to HeaderPriority.
 	HeaderPriorityFunc func(req *http.Request) *PriorityParam
 
+	// HPACKIndexingPolicy, if non-nil, decides which header fields the HPACK
+	// encoder adds to its dynamic table, and so which representation each
+	// field goes out with. Nil keeps the default, which indexes every field
+	// that fits in the table. Use hpack.ChromeIndexingPolicy to encode
+	// headers the way Chrome does.
+	HPACKIndexingPolicy hpack.IndexingPolicy
+
+	// MaxDataFrameSize, if non-zero, caps the payload of the DATA frames the
+	// transport writes, even when the peer's SETTINGS_MAX_FRAME_SIZE allows
+	// a larger one. Zero follows the peer's limit, which is what the frame
+	// layer alone requires. Chrome keeps a whole DATA frame within 16 KiB,
+	// so it writes 16,375-byte payloads (16,384 minus the 9-byte frame
+	// header) to a server advertising 16,384 and to one advertising 65,536.
+	// Trailers are unaffected: they are split at the peer's limit.
+	MaxDataFrameSize uint32
+
 	// PriorityDependencies, if true, makes each new stream depend
 	// exclusively on an open stream on its connection, overriding the
 	// StreamDep and Exclusive of its HEADERS priority: the most recently
@@ -932,6 +948,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 	// TODO: SetMaxDynamicTableSize, SetMaxDynamicTableSizeLimit on
 	// henc in response to SETTINGS frames?
 	cc.henc = hpack.NewEncoder(&cc.hbuf)
+	cc.henc.SetIndexingPolicy(t.HPACKIndexingPolicy)
 
 	if t.AllowHTTP {
 		cc.nextStreamID = 3
@@ -1668,8 +1685,15 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 	maxFrameSize := int(cc.maxFrameSize)
 	cc.mu.Unlock()
 
+	// DATA payloads can be capped below the peer's limit, which trailers
+	// below are not: they are split at maxFrameSize.
+	maxDataSize := maxFrameSize
+	if lim := int(cc.t.MaxDataFrameSize); lim > 0 && lim < maxDataSize {
+		maxDataSize = lim
+	}
+
 	// Scratch buffer for reading into & writing from.
-	scratchLen := cs.frameScratchBufferLen(maxFrameSize)
+	scratchLen := cs.frameScratchBufferLen(maxDataSize)
 	var buf []byte
 	if bp, ok := bufPool.Get().(*[]byte); ok && len(*bp) >= scratchLen {
 		defer bufPool.Put(bp)
@@ -1716,7 +1740,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 		remain := buf[:n]
 		for len(remain) > 0 && err == nil {
 			var allowed int32
-			allowed, err = cs.awaitFlowControl(len(remain))
+			allowed, err = cs.awaitFlowControl(min(len(remain), maxDataSize))
 			switch {
 			case err == errStopReqBodyWrite:
 				return err

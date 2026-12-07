@@ -108,15 +108,15 @@ func TestEncoderSearchTable(t *testing.T) {
 		{pair(":method", "GET"), 2, true},
 
 		// Only name match because Sensitive == true. This is allowed to match
-		// any ":method" entry. The current implementation uses the last entry
-		// added in newStaticTable.
-		{HeaderField{":method", "GET", true}, 3, false},
+		// any ":method" entry. The current implementation uses the lowest
+		// index a name has in the static table, as browsers do.
+		{HeaderField{":method", "GET", true}, 2, false},
 
 		// Only Name matches
 		{pair("foo", "..."), uint64(staticTable.len()) + 3, false},
 		{pair("blake", "..."), uint64(staticTable.len()) + 2, false},
 		// As before, this is allowed to match any ":method" entry.
-		{pair(":method", "..."), 3, false},
+		{pair(":method", "..."), 2, false},
 
 		// None match
 		{pair("foo-", "bar"), 0, false},

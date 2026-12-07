@@ -26,8 +26,58 @@ type Encoder struct {
 	// tableSizeUpdate indicates whether "Header Table Size
 	// Update" is required.
 	tableSizeUpdate bool
-	w               io.Writer
-	buf             []byte
+	// indexingPolicy, when non-nil, replaces the default decision of
+	// which fields are added to the dynamic table.
+	indexingPolicy IndexingPolicy
+	w              io.Writer
+	buf            []byte
+}
+
+// IndexingPolicy reports whether the encoder should add f to its dynamic
+// table. That also picks f's representation on the wire: a field that is
+// added goes out as a literal with incremental indexing (RFC 7541 §6.2.1) and
+// can be sent as a reference to the table afterwards, while one that is not
+// goes out as a literal without indexing (§6.2.2) every time. Fields marked
+// Sensitive never reach the policy.
+//
+// Browsers differ here, so the policy is part of an HTTP/2 client's
+// fingerprint: see ChromeIndexingPolicy.
+type IndexingPolicy func(f HeaderField) bool
+
+// ChromeIndexingPolicy indexes the fields Chrome indexes. It is quiche's
+// HpackEncoder DefaultPolicy (quiche/http2/hpack/hpack_encoder.cc), which
+// Chromium installs on every client encoder:
+//
+//	bool DefaultPolicy(absl::string_view name, absl::string_view /* value */) {
+//	  if (name.empty()) return false;
+//	  if (name[0] == kPseudoHeaderPrefix) {
+//	    return name == ":authority";
+//	  }
+//	  return true;
+//	}
+//
+// Every regular header is indexed, cookie and authorization included, and the
+// only pseudo-header that is, is :authority. The other pseudo-headers Chrome
+// sends are usually full static-table matches (:method GET, :scheme https,
+// :path /), whose representation is an index either way, so the difference
+// shows on the wire for a :path outside the static table: Chrome repeats it
+// as a literal on every request, where the default policy sends it once and
+// then refers back to the dynamic table.
+func ChromeIndexingPolicy(f HeaderField) bool {
+	if f.Name == "" {
+		return false
+	}
+	if f.Name[0] == ':' {
+		return f.Name == ":authority"
+	}
+	return true
+}
+
+// SetIndexingPolicy sets the policy deciding which fields are added to the
+// dynamic table. A nil policy restores the default, which indexes every
+// field that fits in the table.
+func (e *Encoder) SetIndexingPolicy(p IndexingPolicy) {
+	e.indexingPolicy = p
 }
 
 // NewEncoder returns a new Encoder which performs HPACK encoding. An
@@ -133,7 +183,13 @@ func (e *Encoder) SetMaxDynamicTableSizeLimit(v uint32) {
 
 // shouldIndex reports whether f should be indexed.
 func (e *Encoder) shouldIndex(f HeaderField) bool {
-	return !f.Sensitive && f.Size() <= e.dynTab.maxSize
+	if f.Sensitive {
+		return false
+	}
+	if e.indexingPolicy != nil {
+		return e.indexingPolicy(f)
+	}
+	return f.Size() <= e.dynTab.maxSize
 }
 
 // appendIndexed appends index i, as encoded in "Indexed Header Field"
