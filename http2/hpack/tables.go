@@ -197,6 +197,16 @@ func newStaticTable() *headerFieldTable {
 	for _, e := range staticTableEntries[:] {
 		t.addEntry(e)
 	}
+	// addEntry keeps the newest id for a name, which is what a dynamic table
+	// wants: its newest entry is the likeliest to match the value too. In the
+	// static table, where nothing is ever evicted, that picks the higher of
+	// the two indexes a repeated name has — ":path: /index.html" (5) over
+	// ":path: /" (4) — while browsers emit the lower one. Chrome 157 sends
+	// ":path: /fingerprint-check" as a literal with name index 4, so keep the
+	// lowest id per name and encode the same byte it does.
+	for i := len(t.ents) - 1; i >= 0; i-- {
+		t.byName[t.ents[i].Name] = uint64(i) + 1
+	}
 	return t
 }
 
